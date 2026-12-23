@@ -7,16 +7,23 @@ import re
 import json
 import csv
 import time
-import pty
-import select
 import signal
 import tempfile
 import subprocess
+import threading
+import queue
 from html import escape
 
-# --------------------------------------------------
-# Configuration
-# --------------------------------------------------
+IS_WINDOWS = os.name == "nt"
+
+if not IS_WINDOWS:
+    import pty
+    import termios
+
+
+# ==================================================
+# CONFIGURATION
+# ==================================================
 
 OVERLAP = 40
 RETRY_DELAY = 5
@@ -24,44 +31,61 @@ RETRY_DELAY = 5
 MAX_CONSECUTIVE_RECOVERIES = 5
 SUCCESS_PROGRESS_THRESHOLD = 100
 
+AIRPLANE_ENABLE = [
+    "su", "-c", "cmd connectivity airplane-mode enable"
+]
+
+AIRPLANE_DISABLE = [
+    "su", "-c", "cmd connectivity airplane-mode disable"
+]
+
 SUPPORTED_FORMATS = {
     "json", "ejson", "html", "md", "csv", "ecsv"
 }
+
+
+# ==================================================
+# ARGUMENTS
+# ==================================================
+
+args = sys.argv[1:]
+
+TEST_MODE = "--test" in args
+
+if TEST_MODE:
+    args.remove("--test")
 
 
 def die(message):
     sys.exit(f"[!] {message}")
 
 
-def get_arg(args, flag, default=None):
+def get_arg(arguments, flag, default=None):
     try:
-        return args[args.index(flag) + 1]
+        return arguments[arguments.index(flag) + 1]
     except (ValueError, IndexError):
         return default
 
 
-def remove_option(args, flag, takes_value=True):
+def remove_option(arguments, flag, takes_value=True):
     result = []
     i = 0
 
-    while i < len(args):
-        if args[i] == flag:
+    while i < len(arguments):
+        if arguments[i] == flag:
             i += 2 if takes_value else 1
         else:
-            result.append(args[i])
+            result.append(arguments[i])
             i += 1
 
     return result
 
 
-# --------------------------------------------------
-# Arguments
-# --------------------------------------------------
-
-args = sys.argv[1:]
-
 if not args:
-    die("Usage: python3 wrapper.py -u URL -w WORDLIST -o OUTPUT")
+    die(
+        "Usage: python wrapper.py -u URL -w WORDLIST "
+        "-o OUTPUT [--test]"
+    )
 
 output_file = get_arg(args, "-o")
 wordlist_arg = get_arg(args, "-w")
@@ -92,40 +116,137 @@ total = len(words)
 if total == 0:
     die("Wordlist is empty")
 
-
-# Remove wrapper-controlled options.
-# Remove -s because we want the full ffuf output.
-
+# Remove wrapper-managed arguments.
 clean_args = args.copy()
-
 clean_args = remove_option(clean_args, "-w")
 clean_args = remove_option(clean_args, "-o")
 clean_args = remove_option(clean_args, "-of")
 clean_args = remove_option(clean_args, "-s", False)
 
+if IS_WINDOWS and not TEST_MODE:
+    die(
+        "Real airplane-mode recovery requires Linux/Termux. "
+        "Use --test on Windows."
+    )
 
-# --------------------------------------------------
-# Global scan state
-# --------------------------------------------------
+
+# ==================================================
+# STATE
+# ==================================================
 
 results = {}
 
 offset = 0
-
+furthest_progress = 0
+last_recovery_progress = 0
 consecutive_recoveries = 0
 
-# Furthest absolute wordlist position observed
-furthest_progress = 0
-
-# Progress position recorded at the previous recovery
-last_recovery_progress = 0
-
-stop_scan = False
+ANSI_RE = re.compile(
+    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
+)
 
 
-# --------------------------------------------------
-# Result handling
-# --------------------------------------------------
+# ==================================================
+# COMMAND EXECUTION
+# ==================================================
+
+def run_command(command, description, timeout=15):
+    print(f"[+] {description}", flush=True)
+
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            timeout=timeout
+        )
+
+        if result.stdout.strip():
+            print(result.stdout.strip(), flush=True)
+
+        if result.returncode != 0:
+            print(
+                f"[!] Command failed with exit code "
+                f"{result.returncode}",
+                flush=True
+            )
+            return False
+
+        return True
+
+    except subprocess.TimeoutExpired:
+        print("[!] Command timed out.", flush=True)
+        return False
+
+    except OSError as e:
+        print(f"[!] Could not execute command: {e}", flush=True)
+        return False
+
+
+# ==================================================
+# AIRPLANE MODE
+# ==================================================
+
+def cycle_airplane_mode():
+
+    if TEST_MODE:
+        print(
+            "\n[TEST] Error detected: simulating network recovery.",
+            flush=True
+        )
+
+        print("[TEST] Would enable airplane mode.", flush=True)
+        print("[TEST] Waiting 1 second...", flush=True)
+        time.sleep(1)
+
+        print("[TEST] Would disable airplane mode.", flush=True)
+        print("[TEST] Waiting 3 seconds...", flush=True)
+        time.sleep(3)
+
+        print(
+            "[TEST] Simulated network recovery completed.",
+            flush=True
+        )
+
+        return True
+
+    enabled = run_command(
+        AIRPLANE_ENABLE,
+        "Enabling airplane mode..."
+    )
+
+    if not enabled:
+        print("[!] Could not enable airplane mode.", flush=True)
+        return False
+
+    time.sleep(1)
+
+    disabled = run_command(
+        AIRPLANE_DISABLE,
+        "Disabling airplane mode..."
+    )
+
+    if not disabled:
+        print(
+            "[!] WARNING: Airplane mode may still be enabled.",
+            flush=True
+        )
+        return False
+
+    print(
+        "[+] Waiting 3 seconds for network recovery...",
+        flush=True
+    )
+
+    time.sleep(3)
+
+    return True
+
+
+# ==================================================
+# RESULT HANDLING
+# ==================================================
 
 def result_key(result):
     stable = {
@@ -158,20 +279,16 @@ def export_results():
     data = list(results.values())
 
     if output_format in ("json", "ejson"):
-
         with open(output_file, "w") as f:
             json.dump({"results": data}, f, indent=2)
 
     elif output_format == "md":
-
         with open(output_file, "w") as f:
             f.write("# ffuf results\n\n")
             f.write(f"Total findings: {len(data)}\n\n")
-
             f.write(
                 "| URL | Status | Length | Words | Lines | Duration |\n"
             )
-
             f.write(
                 "|---|---:|---:|---:|---:|---:|\n"
             )
@@ -187,7 +304,6 @@ def export_results():
                 )
 
     elif output_format in ("csv", "ecsv"):
-
         fields = [
             "url", "status", "length", "words",
             "lines", "content-type", "redirectlocation",
@@ -195,7 +311,6 @@ def export_results():
         ]
 
         with open(output_file, "w", newline="") as f:
-
             writer = csv.DictWriter(
                 f,
                 fieldnames=fields,
@@ -213,9 +328,12 @@ def export_results():
                 writer.writerow(row)
 
     elif output_format == "html":
+        fields = [
+            "url", "status", "length",
+            "words", "lines", "duration"
+        ]
 
         with open(output_file, "w") as f:
-
             f.write(
                 "<!DOCTYPE html><html><head>"
                 "<meta charset='utf-8'>"
@@ -224,11 +342,6 @@ def export_results():
                 f"<p>Total findings: {len(data)}</p>"
                 "<table border='1'><thead><tr>"
             )
-
-            fields = [
-                "url", "status", "length",
-                "words", "lines", "duration"
-            ]
 
             for field in fields:
                 f.write(f"<th>{escape(field)}</th>")
@@ -248,31 +361,26 @@ def export_results():
             f.write("</tbody></table></body></html>")
 
 
-# --------------------------------------------------
-# Continuous progress tracking
-# --------------------------------------------------
+# ==================================================
+# OUTPUT PARSING
+# ==================================================
 
-ANSI_RE = re.compile(
-    r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))"
-)
-
-
-def track_progress(line, current_offset):
+def parse_line(line, state, attempt_offset):
     global furthest_progress
 
     clean = ANSI_RE.sub("", line)
 
-    match = re.search(
+    progress_match = re.search(
         r"Progress:\s*\[(\d+)/(\d+)\]",
         clean
     )
 
-    if match:
-        progress = int(match.group(1))
+    if progress_match:
+        local_progress = int(progress_match.group(1))
 
         absolute_progress = min(
             total,
-            current_offset + progress
+            attempt_offset + local_progress
         )
 
         furthest_progress = max(
@@ -280,40 +388,20 @@ def track_progress(line, current_offset):
             absolute_progress
         )
 
+        state["progress"] = local_progress
 
-# --------------------------------------------------
-# Error detection
-# --------------------------------------------------
-
-def parse_line(line, state):
-    clean = ANSI_RE.sub("", line)
-
-    # Progress
-    match = re.search(
-        r"Progress:\s*\[(\d+)/(\d+)\]",
-        clean
-    )
-
-    if match:
-        state["progress"] = int(match.group(1))
-
-    # Error counter
-    match = re.search(
+    error_match = re.search(
         r"Errors:\s*(\d+)",
         clean
     )
 
-    if match:
-        errors = int(match.group(1))
+    if error_match:
+        errors = int(error_match.group(1))
 
         if errors > state["errors"]:
-
             state["errors"] = errors
 
-            print(
-                "\n[!] Error detected. Initiating recovery procedure...",
-                flush=True
-            )
+            print("\n[!] Error counter increased.", flush=True)
 
             return True
 
@@ -322,133 +410,161 @@ def parse_line(line, state):
     return False
 
 
-# --------------------------------------------------
-# Airplane mode recovery
-# --------------------------------------------------
+def process_output_chunk(chunk, buffer, state, attempt_offset):
+    buffer += chunk
 
-def cycle_airplane_mode():
+    lines = re.split(r"[\r\n]+", buffer)
+    buffer = lines.pop()
 
-    print(
-        "\n[!] Initiating mobile network recovery...",
-        flush=True
-    )
+    detected_error = False
+
+    for line in lines:
+        if parse_line(line, state, attempt_offset):
+            detected_error = True
+
+    return buffer, detected_error
+
+
+# ==================================================
+# PROCESS OUTPUT READER
+# ==================================================
+
+def start_ffuf(command):
+    output_queue = queue.Queue()
+
+    if IS_WINDOWS:
+        process = subprocess.Popen(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            bufsize=0,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
+        )
+
+        def reader():
+            try:
+                while True:
+                    chunk = process.stdout.read(1)
+
+                    if not chunk:
+                        break
+
+                    output_queue.put(chunk)
+
+            except (OSError, ValueError):
+                pass
+
+            finally:
+                output_queue.put(None)
+
+        thread = threading.Thread(
+            target=reader,
+            daemon=True
+        )
+
+        thread.start()
+
+        return process, output_queue, thread, None
+
+    master, slave = pty.openpty()
 
     try:
+        attrs = termios.tcgetattr(slave)
+        attrs[1] &= ~termios.OPOST
 
-        enable = subprocess.run(
-            [
-                "su",
-                "-c",
-                "cmd connectivity airplane-mode enable"
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15
+        termios.tcsetattr(
+            slave,
+            termios.TCSANOW,
+            attrs
         )
 
-        if enable.returncode != 0:
+    except (OSError, termios.error):
+        pass
 
-            print(
-                "[!] Failed to enable airplane mode.",
-                flush=True
-            )
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.DEVNULL,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True
+    )
 
-            if enable.stderr.strip():
-                print(enable.stderr.strip(), flush=True)
+    os.close(slave)
 
-            return False
+    def reader():
+        try:
+            while True:
+                chunk = os.read(master, 4096)
 
-        print(
-            "[+] Airplane mode enabled.",
-            flush=True
-        )
+                if not chunk:
+                    break
 
-        time.sleep(1)
+                output_queue.put(chunk)
 
-        disable = subprocess.run(
-            [
-                "su",
-                "-c",
-                "cmd connectivity airplane-mode disable"
-            ],
-            capture_output=True,
-            text=True,
-            timeout=15
-        )
+        except OSError:
+            pass
 
-        if disable.returncode != 0:
+        finally:
+            output_queue.put(None)
 
-            print(
-                "[!] Failed to disable airplane mode!",
-                flush=True
-            )
+    thread = threading.Thread(
+        target=reader,
+        daemon=True
+    )
 
-            if disable.stderr.strip():
-                print(disable.stderr.strip(), flush=True)
+    thread.start()
 
-            return False
+    return process, output_queue, thread, master
 
-        print(
-            "[+] Airplane mode disabled.",
-            flush=True
-        )
 
-        print(
-            "[*] Waiting 3 seconds for mobile network recovery...",
-            flush=True
-        )
+# ==================================================
+# PROCESS INTERRUPTION
+# ==================================================
 
-        time.sleep(3)
+def interrupt_process(process):
 
-        print(
-            "[+] Mobile network recovery completed.",
-            flush=True
-        )
+    if process.poll() is not None:
+        return
 
-        return True
+    try:
+        if IS_WINDOWS:
+            process.send_signal(signal.CTRL_BREAK_EVENT)
+        else:
+            process.send_signal(signal.SIGINT)
+
+        process.wait(timeout=3)
 
     except subprocess.TimeoutExpired:
+        process.terminate()
 
-        print(
-            "[!] Airplane mode command timed out.",
-            flush=True
-        )
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
-        return False
-
-    except OSError as e:
-
-        print(
-            f"[!] Airplane mode execution failed: {e}",
-            flush=True
-        )
-
-        return False
+    except OSError:
+        process.terminate()
 
 
-# --------------------------------------------------
-# Main scan loop
-# --------------------------------------------------
+# ==================================================
+# MAIN SCAN
+# ==================================================
 
 try:
 
     while offset < total:
-
-        # Create remaining wordlist for this attempt
 
         with tempfile.NamedTemporaryFile(
             mode="w",
             suffix=".txt",
             delete=False
         ) as tmp:
-
             tmp.writelines(words[offset:])
             temp_wordlist = tmp.name
 
-        # Temporary JSON output for this attempt
-
         fd, attempt_output = tempfile.mkstemp(suffix=".json")
-
         os.close(fd)
         os.unlink(attempt_output)
 
@@ -463,18 +579,6 @@ try:
             flush=True
         )
 
-        master, slave = pty.openpty()
-
-        process = subprocess.Popen(
-            ["ffuf"] + run_args,
-            stdin=subprocess.DEVNULL,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True
-        )
-
-        os.close(slave)
-
         state = {
             "progress": 0,
             "errors": 0
@@ -484,294 +588,178 @@ try:
         restart = False
         interrupt_time = None
 
+        command = ["ffuf"] + run_args
+
+        process = None
+        output_queue = None
+        reader_thread = None
+        master = None
+
         try:
+            process, output_queue, reader_thread, master = (
+                start_ffuf(command)
+            )
+
+            output_finished = False
 
             while True:
 
-                ready, _, _ = select.select(
-                    [master], [], [], 0.1
-                )
+                try:
+                    item = output_queue.get(timeout=0.1)
 
-                if ready:
+                    if item is None:
+                        output_finished = True
+                        continue
 
-                    try:
+                    chunk = item.decode(
+                        "utf-8",
+                        errors="replace"
+                    )
 
-                        chunk = os.read(master, 4096).decode(
-                            "utf-8",
-                            errors="replace"
-                        )
+                except queue.Empty:
+                    chunk = None
 
-                    except OSError:
-                        break
-
-                    if not chunk:
-                        break
-
-                    # Forward ALL ffuf output
-
+                if chunk:
+                    # Display original ffuf output.
                     sys.stdout.write(chunk)
                     sys.stdout.flush()
 
-                    # Parse the same output without hiding it
+                    buffer, detected_error = process_output_chunk(
+                        chunk,
+                        buffer,
+                        state,
+                        offset
+                    )
 
-                    buffer += chunk
+                    if detected_error and not restart:
+                        restart = True
+                        interrupt_time = time.monotonic()
 
-                    lines = re.split(r"[\r\n]", buffer)
-                    buffer = lines.pop()
+                        print(
+                            "\n[!] Interrupting ffuf gracefully...",
+                            flush=True
+                        )
 
-                    for line in lines:
+                        interrupt_process(process)
 
-                        # Track progress continuously
-                        track_progress(line, offset)
+                if (
+                    restart
+                    and process.poll() is None
+                    and interrupt_time is not None
+                    and time.monotonic() - interrupt_time > 3
+                ):
+                    process.terminate()
 
-                        if parse_line(line, state) and not restart:
-
-                            restart = True
-
-                            # Graceful stop, allowing ffuf to save results
-
-                            process.send_signal(signal.SIGINT)
-
-                            interrupt_time = time.monotonic()
-
-                            break
-
-                # Force termination only if graceful shutdown hangs
-
-                if restart and process.poll() is None:
-
-                    if (
-                        interrupt_time is not None
-                        and time.monotonic() - interrupt_time > 3
-                    ):
-
-                        process.terminate()
-
-                if process.poll() is not None:
-
-                    # Drain remaining PTY output
-
-                    try:
-
-                        while True:
-
-                            ready, _, _ = select.select(
-                                [master], [], [], 0
-                            )
-
-                            if not ready:
-                                break
-
-                            chunk = os.read(master, 4096).decode(
-                                "utf-8",
-                                errors="replace"
-                            )
-
-                            if not chunk:
-                                break
-
-                            sys.stdout.write(chunk)
-                            sys.stdout.flush()
-
-                            buffer += chunk
-
-                            lines = re.split(r"[\r\n]+", buffer)
-                            buffer = lines.pop()
-
-                            for line in lines:
-
-                                # Continue tracking progress during drain
-                                track_progress(line, offset)
-
-                                if not restart:
-
-                                    if parse_line(line, state):
-                                        restart = True
-
-                    except OSError:
-                        pass
-
-                    # Process any remaining unterminated output
-                    if buffer:
-
-                        track_progress(buffer, offset)
-
-                        if not restart:
-                            if parse_line(buffer, state):
-                                restart = True
-
+                if process.poll() is not None and output_finished:
                     break
+
+            reader_thread.join(timeout=2)
+
+            if buffer:
+                if parse_line(buffer, state, offset):
+                    restart = True
 
             process.wait()
 
         except KeyboardInterrupt:
+            print("\n[!] Stopping ffuf...", flush=True)
 
-            print(
-                "\n[!] Stopping ffuf...",
-                flush=True
-            )
-
-            if process.poll() is None:
-
-                process.send_signal(signal.SIGINT)
-
-                try:
-                    process.wait(timeout=3)
-
-                except subprocess.TimeoutExpired:
-
-                    process.terminate()
-                    process.wait()
+            if process and process.poll() is None:
+                interrupt_process(process)
 
             raise
 
         finally:
+            if process and process.poll() is None:
+                interrupt_process(process)
 
-            os.close(master)
-
-            # Import results from this attempt
+            if master is not None:
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
 
             add_results(attempt_output)
-
-            # Update the SAME final output file
-
             export_results()
 
             if os.path.exists(attempt_output):
                 os.unlink(attempt_output)
 
-            os.unlink(temp_wordlist)
+            if os.path.exists(temp_wordlist):
+                os.unlink(temp_wordlist)
 
-        # --------------------------------------------------
-        # Recovery management
-        # --------------------------------------------------
+        # ------------------------------------------
+        # RECOVERY
+        # ------------------------------------------
 
         if restart:
 
-            # Update absolute progress using the latest state
-
-            current_absolute_progress = min(
-                total,
-                offset + state["progress"]
-            )
-
-            furthest_progress = max(
-                furthest_progress,
-                current_absolute_progress
-            )
-
-            # Calculate progress since previous recovery
-
-            successful_progress = (
+            if (
                 furthest_progress - last_recovery_progress
-            )
-
-            # Reset consecutive recovery counter after
-            # meaningful successful progress
-
-            if successful_progress >= SUCCESS_PROGRESS_THRESHOLD:
-
-                if consecutive_recoveries > 0:
-
-                    print(
-                        "\n[+] Meaningful scan progress detected "
-                        f"({successful_progress} words).",
-                        flush=True
-                    )
-
-                    print(
-                        "[+] Consecutive recovery counter reset.",
-                        flush=True
-                    )
-
+                >= SUCCESS_PROGRESS_THRESHOLD
+            ):
                 consecutive_recoveries = 0
 
-            # Calculate next resume position
-
-            new_offset = max(
-                0,
-                offset + state["progress"] - OVERLAP
-            )
-
-            # Prevent repeated restarts at the same position
-
-            if new_offset <= offset and offset < total:
-
-                new_offset = min(
-                    total,
-                    offset + 1
+                print(
+                    "\n[+] Successful progress threshold reached. "
+                    "Recovery counter reset.",
+                    flush=True
                 )
-
-            offset = new_offset
-
-            # Count this recovery trigger
 
             consecutive_recoveries += 1
 
-            last_recovery_progress = furthest_progress
-
             print(
-                f"\n[!] Consecutive recovery attempts: "
+                f"\n[!] Recovery attempt "
                 f"{consecutive_recoveries}/"
                 f"{MAX_CONSECUTIVE_RECOVERIES}",
                 flush=True
             )
 
-            print(
-                f"[+] Resume position: {offset}/{total}",
-                flush=True
-            )
-
-            # Strict recovery limit:
-            # The fifth consecutive error stops the scan.
-            # No additional airplane-mode cycle is performed.
-
             if consecutive_recoveries >= MAX_CONSECUTIVE_RECOVERIES:
-
                 print(
-                    "\n[!] Maximum consecutive recovery attempts reached.",
+                    "\n[!] Maximum consecutive recoveries reached. "
+                    "Stopping scan.",
                     flush=True
                 )
-
-                print(
-                    "[!] Stopping scan to prevent an endless recovery loop.",
-                    flush=True
-                )
-
-                stop_scan = True
                 break
 
-            # Reset mobile network before resuming
+            last_recovery_progress = furthest_progress
 
-            cycle_airplane_mode()
+            offset = max(
+                0,
+                offset + state["progress"] - OVERLAP
+            )
 
             print(
-                "\n[+] Resuming ffuf scan...",
+                "\n[+] Results saved.",
                 flush=True
             )
 
-        else:
+            if not cycle_airplane_mode():
+                print(
+                    "[!] Network recovery failed. Stopping scan.",
+                    flush=True
+                )
+                break
 
+            print(
+                f"\n[+] Restarting in {RETRY_DELAY}s..."
+                f"\n[+] Resume position: {offset}/{total}",
+                flush=True
+            )
+
+            time.sleep(RETRY_DELAY)
+
+        else:
             break
 
-
 except KeyboardInterrupt:
-
-    print(
-        "\n[!] Scan interrupted by user.",
-        flush=True
-    )
+    print("\n[!] Scan interrupted by user.", flush=True)
 
 finally:
-
     export_results()
 
     print("\n[+] Scan finished.")
-
-    if stop_scan:
-        print("[!] Scan stopped: recovery limit reached.")
-
     print(f"[+] Results: {output_file}")
     print(f"[+] Format: {output_format}")
     print(f"[+] Unique findings: {len(results)}")
-    print(f"[+] Consecutive recovery attempts: {consecutive_recoveries}")
