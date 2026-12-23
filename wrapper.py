@@ -516,7 +516,7 @@ try:
 
                     buffer += chunk
 
-                    lines = re.split(r"[\r\n]+", buffer)
+                    lines = re.split(r"[\r\n]", buffer)
                     buffer = lines.pop()
 
                     for line in lines:
