@@ -1,8 +1,9 @@
 # ffuf results
 
-Total findings: 2
+Total findings: 3
 
 | URL | Status | Length | Words | Lines | Duration |
 |---|---:|---:|---:|---:|---:|
-| https://alashwas.com/assets | 301 | 178 | 6 | 8 | 59771100 |
-| https://alashwas.com/images | 301 | 178 | 6 | 8 | 49132900 |
+| https://alashwas.com/assets | 301 | 178 | 6 | 8 | 51033700 |
+| https://alashwas.com/images | 301 | 178 | 6 | 8 | 67213600 |
+| https://alashwas.com/js | 301 | 178 | 6 | 8 | 54038100 |

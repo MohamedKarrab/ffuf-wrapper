@@ -12,6 +12,7 @@ import tempfile
 import subprocess
 import threading
 import queue
+import shutil
 from html import escape
 
 IS_WINDOWS = os.name == "nt"
@@ -429,6 +430,61 @@ def process_output_chunk(chunk, buffer, state, attempt_offset):
 # PROCESS OUTPUT READER
 # ==================================================
 
+class TerminalOutput:
+    records = re.compile(
+        r"\x1b\[[012]?K|\r|\n|:: Progress:[^\r\n]*?:: Errors:\s*\d+\s*::"
+    )
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = ""
+        self.progress_width = 0
+
+    def clear_progress(self):
+        if self.progress_width:
+            self.stream.write("\r" + " " * self.progress_width + "\r")
+            self.progress_width = 0
+
+    def write(self, chunk):
+        self.buffer += chunk
+
+        while match := self.records.search(self.buffer):
+            record = match.group()
+            prefix = self.buffer[:match.start()]
+            self.buffer = self.buffer[match.end():]
+
+            if record.startswith("\x1b") or record == "\r":
+                self.buffer = prefix + self.buffer
+                continue
+
+            if prefix or (record == "\n" and not self.progress_width):
+                self.clear_progress()
+                self.stream.write(prefix + "\n")
+
+            if record.startswith(":: Progress:"):
+                self.clear_progress()
+                if self.stream.isatty():
+                    width = shutil.get_terminal_size().columns - 1
+                    record = record[:max(1, width)]
+                    self.stream.write(record)
+                    self.progress_width = len(record)
+                else:
+                    self.stream.write(record + "\n")
+
+        self.stream.flush()
+
+    def finish(self):
+        if self.buffer:
+            self.clear_progress()
+            self.stream.write(self.buffer + "\n")
+            self.buffer = ""
+        elif self.progress_width:
+            self.stream.write("\n")
+            self.progress_width = 0
+
+        self.stream.flush()
+
+
 def start_ffuf(command):
     output_queue = queue.Queue()
 
@@ -585,6 +641,7 @@ try:
         }
 
         buffer = ""
+        terminal_output = TerminalOutput(sys.stdout)
         restart = False
         interrupt_time = None
 
@@ -620,9 +677,7 @@ try:
                     chunk = None
 
                 if chunk:
-                    # Display original ffuf output.
-                    sys.stdout.write(chunk)
-                    sys.stdout.flush()
+                    terminal_output.write(chunk)
 
                     buffer, detected_error = process_output_chunk(
                         chunk,
@@ -654,6 +709,7 @@ try:
                     break
 
             reader_thread.join(timeout=2)
+            terminal_output.finish()
 
             if buffer:
                 if parse_line(buffer, state, offset):
@@ -662,6 +718,7 @@ try:
             process.wait()
 
         except KeyboardInterrupt:
+            terminal_output.finish()
             print("\n[!] Stopping ffuf...", flush=True)
 
             if process and process.poll() is None:
